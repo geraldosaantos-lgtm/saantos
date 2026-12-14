@@ -5,6 +5,7 @@ import {
   formatPlate,
   normalizePlate,
   findPlateOwner,
+  normalizeClientName,
   getAllRegisteredVehicles,
   FlatVehicleItem,
   formatDate,
@@ -390,6 +391,21 @@ export const ClientesView: React.FC<ClientesViewProps> = ({
     if (!rawNome) {
       setActiveTab('dados');
       setErrorMsg('Informe o Nome Fantasia ou a Razão Social da empresa/cliente.');
+      return;
+    }
+
+    // Evita cadastrar cliente duplicado com o mesmo nome (causava conflito de exclusividade de placas)
+    const normNewName = normalizeClientName(rawNome);
+    const duplicateClient = clients.find(
+      (c) =>
+        c.id !== formData.id &&
+        normalizeClientName(c.nomeFantasia || c.razaoSocial || '') === normNewName
+    );
+    if (duplicateClient) {
+      setActiveTab('dados');
+      setErrorMsg(
+        `Já existe um cliente cadastrado com o nome "${duplicateClient.nomeFantasia}". Edite o cadastro existente em vez de criar um duplicado.`
+      );
       return;
     }
 

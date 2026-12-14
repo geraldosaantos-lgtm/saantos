@@ -726,11 +726,21 @@ export const loadStoredData = (): AppState => {
         calendarConfig: normalizeCalendarConfig(parsed.goals?.calendarConfig),
       };
 
+      const deduped = deduplicateClients(normalizedClients, cleanLaunches);
+      const finalLaunches =
+        Object.keys(deduped.idRemap).length > 0
+          ? cleanLaunches.map((l) =>
+              l.clienteId && deduped.idRemap[l.clienteId]
+                ? { ...l, clienteId: deduped.idRemap[l.clienteId] }
+                : l
+            )
+          : cleanLaunches;
+
       const state: AppState = {
         company: normalizedCompany,
         services: normalizedServices,
-        clients: normalizedClients,
-        launches: cleanLaunches,
+        clients: deduped.clients,
+        launches: finalLaunches,
         goals: normalizedGoals,
         accountsPlan: rawAccountsPlan,
         financialEntries: rawFinancialEntries,
@@ -819,6 +829,110 @@ export const formatPlate = (val: string): string => {
   return clean;
 };
 
+export const normalizeClientName = (val: string): string => {
+  return (val || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toUpperCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+};
+
+export interface DeduplicateClientsResult {
+  clients: Client[];
+  removedIds: string[];
+  idRemap: Record<string, string>;
+}
+
+/**
+ * Unifica eventuais clientes duplicados com o mesmo Nome Fantasia / Razão Social,
+ * preservando o cadastro principal (com mais lançamentos / dados completos) e mesclando os veículos.
+ */
+export const deduplicateClients = (
+  clients: Client[],
+  launches: ServiceLaunch[] = []
+): DeduplicateClientsResult => {
+  if (!Array.isArray(clients) || clients.length <= 1) {
+    return { clients: clients || [], removedIds: [], idRemap: {} };
+  }
+
+  const launchCounts = new Map<string, number>();
+  launches.forEach((l) => {
+    if (l.clienteId) {
+      launchCounts.set(l.clienteId, (launchCounts.get(l.clienteId) || 0) + 1);
+    }
+  });
+
+  const groups = new Map<string, Client[]>();
+  const orderedKeys: string[] = [];
+
+  clients.forEach((c) => {
+    const key = normalizeClientName(c.nomeFantasia || c.razaoSocial || '') || c.id;
+    if (!groups.has(key)) {
+      groups.set(key, []);
+      orderedKeys.push(key);
+    }
+    groups.get(key)!.push(c);
+  });
+
+  const resultClients: Client[] = [];
+  const removedIds: string[] = [];
+  const idRemap: Record<string, string> = {};
+
+  const scoreClient = (c: Client): number => {
+    let score = (launchCounts.get(c.id) || 0) * 1000;
+    const cleanEmail = (c.email || '').trim();
+    if (cleanEmail && cleanEmail.includes('@')) score += 50;
+    const digitsCnpj = (c.cnpj || '').replace(/\D/g, '');
+    if (digitsCnpj.length >= 11) score += 40;
+    if ((c.telefone || '').replace(/\D/g, '').length >= 8) score += 20;
+    if ((c.endereco || '').trim().length >= 5) score += 15;
+    if (Array.isArray(c.veiculos)) score += c.veiculos.length * 5;
+    return score;
+  };
+
+  orderedKeys.forEach((key) => {
+    const group = groups.get(key)!;
+    if (group.length === 1) {
+      resultClients.push(group[0]);
+      return;
+    }
+
+    const sorted = [...group].sort((a, b) => scoreClient(b) - scoreClient(a));
+    const primary = sorted[0];
+    const duplicates = sorted.slice(1);
+
+    const vehicleMap = new Map<string, { placa: string; modelo: string; cadastradoEm?: string }>();
+    const addVehicles = (list?: { placa: string; modelo: string; cadastradoEm?: string }[]) => {
+      if (!Array.isArray(list)) return;
+      list.forEach((v) => {
+        const norm = normalizePlate(v.placa);
+        if (norm && !vehicleMap.has(norm)) {
+          vehicleMap.set(norm, {
+            placa: formatPlate(v.placa).toUpperCase(),
+            modelo: (v.modelo || '').toUpperCase(),
+            cadastradoEm: v.cadastradoEm,
+          });
+        }
+      });
+    };
+
+    addVehicles(primary.veiculos);
+    duplicates.forEach((dup) => {
+      addVehicles(dup.veiculos);
+      removedIds.push(dup.id);
+      idRemap[dup.id] = primary.id;
+    });
+
+    resultClients.push({
+      ...primary,
+      veiculos: Array.from(vehicleMap.values()),
+    });
+  });
+
+  return { clients: resultClients, removedIds, idRemap };
+};
+
 export interface PlateConflictInfo {
   client: Client | { id: string; nomeFantasia: string; razaoSocial?: string; cnpj?: string };
   vehicle?: { placa: string; modelo: string };
@@ -839,9 +953,24 @@ export const findPlateOwner = (
   const norm = normalizePlate(plate);
   if (!norm || norm.length < 4) return null;
 
+  const currentClient = currentClientId
+    ? clients.find((c) => c.id === currentClientId)
+    : undefined;
+  const currentNormName = currentClient
+    ? normalizeClientName(currentClient.nomeFantasia || currentClient.razaoSocial || '')
+    : '';
+
+  const isSameClient = (otherId?: string, otherName?: string) => {
+    if (currentClientId && otherId && otherId === currentClientId) return true;
+    if (currentNormName && otherName && normalizeClientName(otherName) === currentNormName) {
+      return true;
+    }
+    return false;
+  };
+
   // 1. Checa se a placa está cadastrada na frota de outro cliente
   for (const c of clients) {
-    if (currentClientId && c.id === currentClientId) continue;
+    if (isSameClient(c.id, c.nomeFantasia || c.razaoSocial)) continue;
     if (Array.isArray(c.veiculos)) {
       const v = c.veiculos.find((veh) => normalizePlate(veh.placa) === norm);
       if (v) {
@@ -857,7 +986,7 @@ export const findPlateOwner = (
         (!excludeLaunchId || l.id !== excludeLaunchId) &&
         normalizePlate(l.placa) === norm &&
         l.clienteId &&
-        l.clienteId !== currentClientId
+        !isSameClient(l.clienteId, l.clienteNome)
     );
     if (launchConflict) {
       const ownerClient = clients.find((c) => c.id === launchConflict.clienteId);

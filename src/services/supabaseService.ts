@@ -180,7 +180,8 @@ export async function fetchStateFromSupabase(): Promise<Partial<AppState> | null
           state.launches.forEach((l) => {
             if (
               l.clienteId === c.id ||
-              (l.clienteNome &&
+              (!l.clienteId &&
+                l.clienteNome &&
                 l.clienteNome.toUpperCase() === (c.nome_fantasia || '').toUpperCase())
             ) {
               const norm = normalizePlate(l.placa || '');

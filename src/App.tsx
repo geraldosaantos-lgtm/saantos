@@ -18,6 +18,8 @@ import {
   normalizePlate,
   formatPlate,
   findPlateOwner,
+  normalizeClientName,
+  deduplicateClients,
   defaultAccountsPlan,
   defaultFinancialCustomFields,
   defaultBankAccounts,
@@ -136,18 +138,38 @@ export default function App() {
               localOnlyLaunches.forEach((l) => syncLaunchToSupabase(l));
             }
 
-            // Clientes locais não presentes na nuvem (preserva todos os clientes reais cadastrados pelo usuário)
+            // Clientes locais não presentes na nuvem (evita ressuscitar duplicatas locais cujo nome já existe na nuvem)
             const DEMO_CLIENT_CNPJS = ['45.123.789/0001-12', '18.990.456/0001-34', '23.888.777/0001-55'];
             const remoteClients = remoteData.clients || [];
             const remoteClientIds = new Set(remoteClients.map((c) => c.id));
-            const localOnlyClients = prev.clients.filter(
-              (c) => !remoteClientIds.has(c.id) && !DEMO_CLIENT_CNPJS.includes(c.cnpj)
+            const remoteClientNames = new Set(
+              remoteClients
+                .map((c) => normalizeClientName(c.nomeFantasia || c.razaoSocial || ''))
+                .filter(Boolean)
             );
+            const localOnlyClients = prev.clients.filter((c) => {
+              if (remoteClientIds.has(c.id) || DEMO_CLIENT_CNPJS.includes(c.cnpj)) return false;
+              const normName = normalizeClientName(c.nomeFantasia || c.razaoSocial || '');
+              if (normName && remoteClientNames.has(normName)) return false;
+              return true;
+            });
             if (localOnlyClients.length > 0) {
               localOnlyClients.forEach((c) => syncClientToSupabase(c));
             }
-            const mergedClients =
+            const rawMergedClients =
               remoteClients.length > 0 ? [...remoteClients, ...localOnlyClients] : prev.clients;
+            const dedupedClients = deduplicateClients(rawMergedClients, [
+              ...remoteLaunches,
+              ...localOnlyLaunches,
+            ]);
+            if (dedupedClients.removedIds.length > 0) {
+              dedupedClients.removedIds.forEach((remId) => {
+                if (remoteClientIds.has(remId)) {
+                  deleteClientFromSupabase(remId);
+                }
+              });
+            }
+            const mergedClients = dedupedClients.clients;
 
             // Serviços locais não presentes na nuvem
             const remoteServices = remoteData.services || [];
@@ -267,10 +289,19 @@ export default function App() {
                 setData((prev) => {
                   const DEMO_CLIENT_CNPJS = ['45.123.789/0001-12', '18.990.456/0001-34', '23.888.777/0001-55'];
                   const remoteClientIds = new Set(remote.clients!.map((c) => c.id));
-                  const localOnly = prev.clients.filter(
-                    (c) => !remoteClientIds.has(c.id) && !DEMO_CLIENT_CNPJS.includes(c.cnpj)
+                  const remoteClientNames = new Set(
+                    remote.clients!
+                      .map((c) => normalizeClientName(c.nomeFantasia || c.razaoSocial || ''))
+                      .filter(Boolean)
                   );
-                  const updated = { ...prev, clients: [...remote.clients!, ...localOnly] };
+                  const localOnly = prev.clients.filter((c) => {
+                    if (remoteClientIds.has(c.id) || DEMO_CLIENT_CNPJS.includes(c.cnpj)) return false;
+                    const normName = normalizeClientName(c.nomeFantasia || c.razaoSocial || '');
+                    if (normName && remoteClientNames.has(normName)) return false;
+                    return true;
+                  });
+                  const deduped = deduplicateClients([...remote.clients!, ...localOnly], prev.launches);
+                  const updated = { ...prev, clients: deduped.clients };
                   saveStoredData(updated);
                   return updated;
                 });
@@ -290,7 +321,12 @@ export default function App() {
   const handleForceSync = async () => {
     setIsSyncing(true);
     try {
-      await uploadAllLocalDataToSupabase(data);
+      const preUploadDedup = deduplicateClients(data.clients, data.launches);
+      const dataToUpload =
+        preUploadDedup.removedIds.length > 0
+          ? { ...data, clients: preUploadDedup.clients }
+          : data;
+      await uploadAllLocalDataToSupabase(dataToUpload);
       const remote = await fetchStateFromSupabase();
       if (remote) {
         setData((prev) => {
@@ -303,11 +339,20 @@ export default function App() {
           const DEMO_CLIENT_CNPJS = ['45.123.789/0001-12', '18.990.456/0001-34', '23.888.777/0001-55'];
           const remoteClients = remote.clients || [];
           const remoteClientIds = new Set(remoteClients.map((c) => c.id));
-          const localOnlyClients = prev.clients.filter(
-            (c) => !remoteClientIds.has(c.id) && !DEMO_CLIENT_CNPJS.includes(c.cnpj)
+          const remoteClientNames = new Set(
+            remoteClients
+              .map((c) => normalizeClientName(c.nomeFantasia || c.razaoSocial || ''))
+              .filter(Boolean)
           );
-          const mergedClients =
+          const localOnlyClients = prev.clients.filter((c) => {
+            if (remoteClientIds.has(c.id) || DEMO_CLIENT_CNPJS.includes(c.cnpj)) return false;
+            const normName = normalizeClientName(c.nomeFantasia || c.razaoSocial || '');
+            if (normName && remoteClientNames.has(normName)) return false;
+            return true;
+          });
+          const rawMergedClients =
             remoteClients.length > 0 ? [...remoteClients, ...localOnlyClients] : prev.clients;
+          const mergedClients = deduplicateClients(rawMergedClients, cleanRemote).clients;
 
           const remoteAccounts = remote.accountsPlan || [];
           const remoteAccountIds = new Set(remoteAccounts.map((a) => a.id));
