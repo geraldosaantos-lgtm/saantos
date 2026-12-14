@@ -1008,6 +1008,65 @@ export const findPlateOwner = (
   return null;
 };
 
+export interface DuplicatePlateLaunchInfo {
+  scope: 'dia' | 'semana';
+  sameDayLaunches: ServiceLaunch[];
+  sameWeekLaunches: ServiceLaunch[];
+}
+
+/**
+ * Verifica se a placa já possui lançamento registrado no mesmo dia civil
+ * ou na mesma semana civil da data informada (ignorando excludeLaunchId ao editar).
+ */
+export const findDuplicatePlateLaunches = (
+  plate: string,
+  targetDateStr: string,
+  launches: ServiceLaunch[] = [],
+  excludeLaunchId?: string
+): DuplicatePlateLaunchInfo | null => {
+  const norm = normalizePlate(plate);
+  if (!norm || norm.length < 7 || !Array.isArray(launches) || launches.length === 0) {
+    return null;
+  }
+
+  const targetDate = parseLaunchDate(targetDateStr) || new Date();
+  if (isNaN(targetDate.getTime())) return null;
+
+  const sameDayLaunches: ServiceLaunch[] = [];
+  const sameWeekLaunches: ServiceLaunch[] = [];
+
+  launches.forEach((l) => {
+    if (excludeLaunchId && l.id === excludeLaunchId) return;
+    if (normalizePlate(l.placa) !== norm) return;
+    const launchDate = parseLaunchDate(l.dataHora);
+    if (!launchDate) return;
+
+    if (isSameDay(launchDate, targetDate)) {
+      sameDayLaunches.push(l);
+      sameWeekLaunches.push(l);
+    } else if (isSameWeek(launchDate, targetDate)) {
+      sameWeekLaunches.push(l);
+    }
+  });
+
+  if (sameWeekLaunches.length === 0) return null;
+
+  const sortByDateDesc = (a: ServiceLaunch, b: ServiceLaunch) => {
+    const da = parseLaunchDate(a.dataHora)?.getTime() || 0;
+    const db = parseLaunchDate(b.dataHora)?.getTime() || 0;
+    return db - da;
+  };
+
+  sameDayLaunches.sort(sortByDateDesc);
+  sameWeekLaunches.sort(sortByDateDesc);
+
+  return {
+    scope: sameDayLaunches.length > 0 ? 'dia' : 'semana',
+    sameDayLaunches,
+    sameWeekLaunches,
+  };
+};
+
 export interface FlatVehicleItem {
   placa: string;
   modelo: string;

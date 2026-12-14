@@ -3,16 +3,18 @@ import { Client, ServiceItem, ServiceLaunch, ServiceItemLaunch } from '../types'
 import { SignaturePad } from './SignaturePad';
 import {
   formatCurrency,
+  formatDateTime,
   formatPlate,
   normalizePlate,
   findPlateOwner,
+  findDuplicatePlateLaunches,
   getLocalDateString,
   getLocalTimeString,
   combineDateTimeToIso,
   SERVICE_CATEGORIES,
   normalizeServiceCategory,
 } from '../utils/storage';
-import { X, Plus, Trash2, CheckCircle, Car, Calendar, Clock, Mail, AlertCircle, ShieldAlert, Check } from 'lucide-react';
+import { X, Plus, Trash2, CheckCircle, Car, Calendar, Clock, Mail, AlertCircle, ShieldAlert, Check, AlertTriangle, Lock } from 'lucide-react';
 
 export interface LaunchEmailOption {
   sendEmail: boolean;
@@ -56,6 +58,12 @@ export const LancamentoModal: React.FC<LancamentoModalProps> = ({
   const [itensServico, setItensServico] = useState<ServiceItemLaunch[]>([]);
   const [selectedServiceToAdd, setSelectedServiceToAdd] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
+
+  // Controle de bloqueio e autorização para placa duplicada no mesmo dia ou na mesma semana
+  const [showDuplicateAuthModal, setShowDuplicateAuthModal] = useState(false);
+  const [authApproverName, setAuthApproverName] = useState('');
+  const [authReason, setAuthReason] = useState('');
+  const [authErrorMsg, setAuthErrorMsg] = useState('');
 
   // Ref para controlar a inicialização e evitar que re-renderizações de fundo apaguem dados digitados
   const initializedLaunchRef = useRef<string | null>(null);
@@ -111,6 +119,10 @@ export const LancamentoModal: React.FC<LancamentoModalProps> = ({
   useEffect(() => {
     if (!isOpen) {
       initializedLaunchRef.current = null;
+      setShowDuplicateAuthModal(false);
+      setAuthApproverName('');
+      setAuthReason('');
+      setAuthErrorMsg('');
       return;
     }
 
@@ -120,6 +132,10 @@ export const LancamentoModal: React.FC<LancamentoModalProps> = ({
       return;
     }
     initializedLaunchRef.current = currentKey;
+    setShowDuplicateAuthModal(false);
+    setAuthApproverName('');
+    setAuthReason('');
+    setAuthErrorMsg('');
 
     if (existingLaunch) {
       if (existingLaunch.dataHora) {
@@ -206,6 +222,16 @@ export const LancamentoModal: React.FC<LancamentoModalProps> = ({
     launches,
     existingLaunch ? existingLaunch.id : undefined
   );
+
+  // Verifica se a placa já foi lançada no mesmo dia ou na mesma semana (para evitar duplicidade)
+  const duplicateLaunchInfo = !otherPlateOwner
+    ? findDuplicatePlateLaunches(
+        placa,
+        dataAtendimento,
+        launches,
+        existingLaunch ? existingLaunch.id : undefined
+      )
+    : null;
 
   // Função para pegar o preço do serviço respeitando a tabela do cliente
   const getServicePriceForClient = (service: ServiceItem, client?: Client): number => {
@@ -299,38 +325,7 @@ export const LancamentoModal: React.FC<LancamentoModalProps> = ({
 
   const valorTotal = itensServico.reduce((acc, curr) => acc + curr.subtotal, 0);
 
-  const handleSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!dataAtendimento.trim() || !horaAtendimento.trim()) {
-      setErrorMsg('Por favor, informe a Data e o Horário do atendimento.');
-      return;
-    }
-
-    if (!placa.trim() || !modelo.trim() || !responsavel.trim() || !nomeCondutor.trim()) {
-      setErrorMsg('Por favor, preencha todos os campos obrigatórios (Placa, Modelo, Responsável, Nome do Condutor).');
-      return;
-    }
-
-    // REGRA DE EXCLUSIVIDADE: Bloqueia lançamento de veículo pertencente ou lançado em outro cliente
-    if (otherPlateOwner) {
-      const proprietario = otherPlateOwner.client.nomeFantasia || otherPlateOwner.client.razaoSocial || 'Outro Cliente';
-      const motivo = otherPlateOwner.origem === 'lancamento' ? 'já foi lançado no histórico de' : 'já está cadastrado na frota de';
-      setErrorMsg(
-        `BLOQUEADO: A placa ${formatPlate(placa)} ${motivo} "${proprietario}". O sistema não permite lançar o mesmo veículo em clientes diferentes!`
-      );
-      return;
-    }
-
-    if (itensServico.length === 0) {
-      setErrorMsg('Adicione pelo menos um serviço ao lançamento.');
-      return;
-    }
-
-    if (!assinatura) {
-      setErrorMsg('A assinatura digital do condutor é obrigatória para conformidade e faturamento.');
-      return;
-    }
-
+  const finalizeSaveLaunch = (authorizationNote?: string) => {
     // REGRA: Ao lançar pela primeira vez um veículo para o cliente, o mesmo fica salvo automaticamente
     if (currentClient && onSaveClient) {
       const cleanPlate = normalizePlate(placa);
@@ -365,6 +360,13 @@ export const LancamentoModal: React.FC<LancamentoModalProps> = ({
       'NÃO INFORMADO'
     ).toUpperCase();
 
+    const baseObs = (observacoes || '').trim().toUpperCase();
+    const finalObs = authorizationNote
+      ? baseObs
+        ? `${baseObs} | ${authorizationNote}`
+        : authorizationNote
+      : baseObs;
+
     const launch: ServiceLaunch = {
       id: existingLaunch ? existingLaunch.id : `lnc-${Date.now()}`,
       numeroOS: existingLaunch ? existingLaunch.numeroOS : `OS-${Math.floor(10000 + Math.random() * 90000)}`,
@@ -389,7 +391,7 @@ export const LancamentoModal: React.FC<LancamentoModalProps> = ({
       })),
       valorTotal: valorTotal,
       assinatura: assinatura,
-      observacoes: (observacoes || '').trim().toUpperCase(),
+      observacoes: finalObs,
       status: 'Concluído',
     };
 
@@ -402,7 +404,71 @@ export const LancamentoModal: React.FC<LancamentoModalProps> = ({
       recipientEmail: currentClient?.email?.trim().toLowerCase() || '',
       saveToClient: false,
     });
+    setShowDuplicateAuthModal(false);
+    setAuthApproverName('');
+    setAuthReason('');
+    setAuthErrorMsg('');
     onClose();
+  };
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!dataAtendimento.trim() || !horaAtendimento.trim()) {
+      setErrorMsg('Por favor, informe a Data e o Horário do atendimento.');
+      return;
+    }
+
+    if (!placa.trim() || !modelo.trim() || !responsavel.trim() || !nomeCondutor.trim()) {
+      setErrorMsg('Por favor, preencha todos os campos obrigatórios (Placa, Modelo, Responsável, Nome do Condutor).');
+      return;
+    }
+
+    // REGRA DE EXCLUSIVIDADE: Bloqueia lançamento de veículo pertencente ou lançado em outro cliente
+    if (otherPlateOwner) {
+      const proprietario = otherPlateOwner.client.nomeFantasia || otherPlateOwner.client.razaoSocial || 'Outro Cliente';
+      const motivo = otherPlateOwner.origem === 'lancamento' ? 'já foi lançado no histórico de' : 'já está cadastrado na frota de';
+      setErrorMsg(
+        `BLOQUEADO: A placa ${formatPlate(placa)} ${motivo} "${proprietario}". O sistema não permite lançar o mesmo veículo em clientes diferentes!`
+      );
+      return;
+    }
+
+    if (itensServico.length === 0) {
+      setErrorMsg('Adicione pelo menos um serviço ao lançamento.');
+      return;
+    }
+
+    if (!assinatura) {
+      setErrorMsg('A assinatura digital do condutor é obrigatória para conformidade e faturamento.');
+      return;
+    }
+
+    // REGRA ANTI-DUPLICIDADE: Se a placa já foi lançada no mesmo dia ou na mesma semana, bloqueia e pede autorização
+    if (duplicateLaunchInfo) {
+      setErrorMsg('');
+      setAuthErrorMsg('');
+      setShowDuplicateAuthModal(true);
+      return;
+    }
+
+    finalizeSaveLaunch();
+  };
+
+  const handleConfirmDuplicateAuthorization = () => {
+    const approver = authApproverName.trim().toUpperCase();
+    const reason = authReason.trim().toUpperCase();
+    if (!approver) {
+      setAuthErrorMsg('Informe o nome do responsável/gestor que está autorizando este 2º lançamento.');
+      return;
+    }
+    if (!reason) {
+      setAuthErrorMsg('Informe o motivo da autorização para registrar na Ordem de Serviço.');
+      return;
+    }
+
+    const scopeLabel = duplicateLaunchInfo?.scope === 'dia' ? 'MESMO DIA' : 'MESMA SEMANA';
+    const note = `[AUTORIZADO 2º LANÇAMENTO (${scopeLabel}) POR: ${approver} - MOTIVO: ${reason}]`;
+    finalizeSaveLaunch(note);
   };
 
   return (
@@ -623,6 +689,8 @@ export const LancamentoModal: React.FC<LancamentoModalProps> = ({
                     className={`w-full px-2.5 py-1.5 sm:py-2 text-xs border rounded-md focus:outline-none focus:ring-2 font-mono font-bold tracking-wider uppercase ${
                       otherPlateOwner
                         ? 'border-red-500 bg-red-50 text-red-950 focus:ring-red-500'
+                        : duplicateLaunchInfo
+                        ? 'border-amber-500 bg-amber-50 text-amber-950 focus:ring-amber-500'
                         : 'border-neutral-300 focus:ring-neutral-900'
                     }`}
                   />
@@ -654,6 +722,48 @@ export const LancamentoModal: React.FC<LancamentoModalProps> = ({
                         A placa <strong>{formatPlate(placa)}</strong> já pertence a{' '}
                         <strong>"{otherPlateOwner.client.nomeFantasia || otherPlateOwner.client.razaoSocial}"</strong>.
                       </p>
+                    </div>
+                  </div>
+                )}
+
+                {/* ALERTA ANTI-DUPLICIDADE: Placa já lançada no mesmo dia ou na mesma semana */}
+                {duplicateLaunchInfo && (
+                  <div className="col-span-full p-2.5 sm:p-3 bg-amber-50 border border-amber-300 rounded-lg text-xs text-amber-950 flex items-start gap-2 animate-in fade-in">
+                    <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                    <div className="space-y-1 text-[11px] flex-1 min-w-0">
+                      <div className="flex flex-wrap items-center justify-between gap-1.5">
+                        <p className="font-extrabold text-amber-950">
+                          {duplicateLaunchInfo.scope === 'dia'
+                            ? `BLOQUEIO PREVENTIVO: Placa ${formatPlate(placa)} já lançada neste mesmo dia!`
+                            : `BLOQUEIO PREVENTIVO: Placa ${formatPlate(placa)} já lançada nesta mesma semana!`}
+                        </p>
+                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-200/80 text-amber-950 text-[10px] font-bold">
+                          <Lock className="w-3 h-3" /> Requer Autorização
+                        </span>
+                      </div>
+                      <p className="text-amber-900">
+                        {duplicateLaunchInfo.sameWeekLaunches.length} lançamento(s) encontrado(s) nesta semana
+                        {duplicateLaunchInfo.sameDayLaunches.length > 0
+                          ? ` (${duplicateLaunchInfo.sameDayLaunches.length} no mesmo dia)`
+                          : ''}
+                        . Ao concluir, será solicitada autorização para evitar duplicidade:
+                      </p>
+                      <div className="space-y-1 pt-0.5">
+                        {duplicateLaunchInfo.sameWeekLaunches.slice(0, 3).map((prev) => (
+                          <div
+                            key={prev.id}
+                            className="px-2 py-1 bg-white/80 border border-amber-200 rounded text-[10px] text-amber-950 flex flex-wrap items-center justify-between gap-1"
+                          >
+                            <span className="font-mono font-bold">
+                              #{prev.numeroOS} · {formatDateTime(prev.dataHora)}
+                            </span>
+                            <span className="truncate max-w-[240px]">
+                              {prev.servicos.map((s) => s.nome).join(', ') || 'Serviço'}
+                            </span>
+                            <span className="font-mono font-bold">{formatCurrency(prev.valorTotal)}</span>
+                          </div>
+                        ))}
+                      </div>
                     </div>
                   </div>
                 )}
@@ -920,19 +1030,180 @@ export const LancamentoModal: React.FC<LancamentoModalProps> = ({
               <button
                 type="submit"
                 disabled={Boolean(otherPlateOwner)}
-                title={otherPlateOwner ? 'Veículo pertence a outro cliente' : undefined}
+                title={
+                  otherPlateOwner
+                    ? 'Veículo pertence a outro cliente'
+                    : duplicateLaunchInfo
+                    ? 'Placa já lançada neste dia/semana — será solicitada autorização'
+                    : undefined
+                }
                 className={`px-3.5 sm:px-5 py-2 text-xs font-bold text-white rounded-lg transition-colors flex items-center justify-center gap-1.5 shadow-sm ${
                   otherPlateOwner
                     ? 'bg-neutral-400 cursor-not-allowed opacity-60'
+                    : duplicateLaunchInfo
+                    ? 'bg-amber-600 hover:bg-amber-700'
                     : 'bg-neutral-900 hover:bg-neutral-800'
                 }`}
               >
-                <CheckCircle className="w-4 h-4" />
-                <span>{existingLaunch ? 'Salvar' : 'Concluir Lançamento'}</span>
+                {duplicateLaunchInfo ? <Lock className="w-4 h-4" /> : <CheckCircle className="w-4 h-4" />}
+                <span>
+                  {duplicateLaunchInfo
+                    ? 'Solicitar Autorização'
+                    : existingLaunch
+                    ? 'Salvar'
+                    : 'Concluir Lançamento'}
+                </span>
               </button>
             </div>
           </div>
         </form>
+
+        {/* Modal Interno de Bloqueio e Autorização para 2º Lançamento no Mesmo Dia ou Semana */}
+        {showDuplicateAuthModal && duplicateLaunchInfo && (
+          <div className="absolute inset-0 z-60 bg-neutral-950/70 backdrop-blur-xs flex items-center justify-center p-3 sm:p-5 overflow-y-auto">
+            <div className="w-full max-w-lg bg-white rounded-2xl shadow-2xl border border-amber-300 overflow-hidden my-auto animate-in fade-in zoom-in-95">
+              <div className="px-4 sm:px-5 py-3.5 bg-amber-50 border-b border-amber-200 flex items-start gap-3">
+                <div className="p-2 bg-amber-600 text-white rounded-xl shrink-0">
+                  <Lock className="w-5 h-5" />
+                </div>
+                <div className="flex-1 min-w-0">
+                  <h3 className="text-sm sm:text-base font-extrabold text-amber-950 leading-tight">
+                    2º Lançamento Bloqueado — Autorização Necessária
+                  </h3>
+                  <p className="text-[11px] sm:text-xs text-amber-900 mt-0.5">
+                    A placa <strong className="font-mono">{formatPlate(placa)}</strong> ({modelo}) já foi lançada{' '}
+                    <strong>
+                      {duplicateLaunchInfo.scope === 'dia' ? 'neste mesmo dia' : 'nesta mesma semana'}
+                    </strong>
+                    . Para evitar duplicidade, confirme a autorização abaixo.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowDuplicateAuthModal(false)}
+                  className="text-amber-700 hover:text-amber-950 p-1 rounded-lg"
+                  aria-label="Fechar autorização"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-4 sm:p-5 space-y-4">
+                {/* Histórico encontrado no mesmo dia/semana */}
+                <div className="space-y-1.5">
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-neutral-500">
+                    Lançamento(s) já registrado(s) ({duplicateLaunchInfo.sameWeekLaunches.length}):
+                  </span>
+                  <div className="max-h-32 overflow-y-auto space-y-1.5">
+                    {duplicateLaunchInfo.sameWeekLaunches.map((prev) => (
+                      <div
+                        key={prev.id}
+                        className="p-2 bg-neutral-50 border border-neutral-200 rounded-lg text-[11px] space-y-0.5"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-mono font-bold text-neutral-900">
+                            OS #{prev.numeroOS} · {formatDateTime(prev.dataHora)}
+                          </span>
+                          <span className="font-mono font-bold text-emerald-700">
+                            {formatCurrency(prev.valorTotal)}
+                          </span>
+                        </div>
+                        <div className="text-[10px] text-neutral-600 flex items-center justify-between gap-2">
+                          <span className="truncate">
+                            {prev.servicos.map((s) => s.nome).join(', ') || 'Serviço'}
+                          </span>
+                          <span className="shrink-0">Condutor: {prev.nomeCondutor}</span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                {authErrorMsg && (
+                  <div className="p-2.5 bg-red-50 border border-red-200 text-red-700 rounded-lg text-xs flex items-center gap-2">
+                    <AlertCircle className="w-4 h-4 shrink-0" />
+                    <span>{authErrorMsg}</span>
+                  </div>
+                )}
+
+                <div className="space-y-3">
+                  <div>
+                    <label className="block text-xs font-bold text-neutral-800 mb-1">
+                      Autorizado por (Responsável / Gestor) *
+                    </label>
+                    <input
+                      type="text"
+                      placeholder="Ex: GERENTE / SUPERVISOR"
+                      value={authApproverName}
+                      onChange={(e) => {
+                        setAuthErrorMsg('');
+                        setAuthApproverName(e.target.value.toUpperCase());
+                      }}
+                      className="w-full px-3 py-2 text-xs border border-neutral-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-amber-600 uppercase"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-bold text-neutral-800 mb-1">
+                      Motivo da Autorização *
+                    </label>
+                    <div className="flex flex-wrap gap-1.5 mb-2">
+                      {[
+                        'RETORNO / NOVA SUJEIRA',
+                        'SERVIÇO COMPLEMENTAR',
+                        'AUTORIZADO PELO CLIENTE',
+                      ].map((preset) => (
+                        <button
+                          key={preset}
+                          type="button"
+                          onClick={() => {
+                            setAuthErrorMsg('');
+                            setAuthReason(preset);
+                          }}
+                          className={`px-2 py-1 text-[10px] font-bold rounded-md border transition-colors ${
+                            authReason === preset
+                              ? 'bg-amber-600 text-white border-amber-600'
+                              : 'bg-neutral-50 text-neutral-700 border-neutral-200 hover:bg-neutral-100'
+                          }`}
+                        >
+                          {preset}
+                        </button>
+                      ))}
+                    </div>
+                    <input
+                      type="text"
+                      placeholder="Descreva o motivo para liberar o 2º lançamento..."
+                      value={authReason}
+                      onChange={(e) => {
+                        setAuthErrorMsg('');
+                        setAuthReason(e.target.value.toUpperCase());
+                      }}
+                      className="w-full px-3 py-2 text-xs border border-neutral-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-amber-600 uppercase"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div className="px-4 sm:px-5 py-3 bg-neutral-50 border-t border-neutral-200 flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowDuplicateAuthModal(false)}
+                  className="px-3.5 py-2 text-xs font-semibold text-neutral-700 bg-white border border-neutral-300 hover:bg-neutral-100 rounded-lg transition-colors"
+                >
+                  Cancelar (Manter Bloqueado)
+                </button>
+                <button
+                  type="button"
+                  onClick={handleConfirmDuplicateAuthorization}
+                  className="px-4 py-2 text-xs font-bold text-white bg-amber-600 hover:bg-amber-700 rounded-lg transition-colors flex items-center gap-1.5 shadow-sm"
+                >
+                  <CheckCircle className="w-4 h-4" />
+                  Autorizar e Lançar
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );
